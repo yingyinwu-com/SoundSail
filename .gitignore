@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-release/
+src-tauri/target/
+src-tauri/resources/yt-dlp.exe
+src-tauri/resources/yt-dlp_macos
+src-tauri/resources/yt-dlp
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
