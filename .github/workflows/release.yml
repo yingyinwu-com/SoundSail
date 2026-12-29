@@ -66,6 +66,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
         with:
           tagName: v__VERSION__
           releaseName: 'SoundSail v__VERSION__'
@@ -76,12 +78,13 @@ jobs:
 
             完整更新记录请查看仓库 [CHANGELOG.md](https://github.com/yingyinwu-com/SoundSail/blob/main/CHANGELOG.md)。
 
-            ### 安装包说明
+            ### 安装包与自动更新说明
             - **Windows**：`.exe` / `.msi`
             - **macOS**：`.dmg`（`aarch64` 对应 Apple Silicon，`x64` 对应 Intel）
             - **Linux**：`.AppImage` / `.deb`
+            - 已内置应用自动检查更新与一键升级，后续版本可直接在软件「设置 → 版本与更新」中在线更新。
 
-            > 首次使用 YouTube 搜索兜底或下载功能时，可在软件「设置」中按需点击下载对应平台的 `yt-dlp`；如当前出口 IP 触发 YouTube 人机验证，可在「账号 → YouTube → 打开官方登录窗」完成登录后自动同步凭证。
+            > 首次使用 YouTube 搜索兜底或下载功能时，可在软件「设置」中按需点击下载对应平台的 `yt-dlp`；如当前出口 IP 触发 YouTube 人机验证，可在「设置 → YouTube 账号 → 官方登录窗」完成登录后自动同步凭证。
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

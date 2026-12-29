@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { getVersion } from '@tauri-apps/api/app';
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check, type Update } from '@tauri-apps/plugin-updater';
 import QRCode from 'qrcode';
 import {
   Check,
@@ -369,6 +372,15 @@ const downloadingYtDlp = ref(false);
 const updatingYtDlp = ref(false);
 const cacheCount = ref(0);
 const savingSettings = ref(false);
+
+// App Auto-Updater
+const appVersion = ref('1.0.0');
+const checkingUpdate = ref(false);
+const installingUpdate = ref(false);
+const updateDownloadPct = ref(0);
+const updateStatusText = ref('');
+const updateStatusOk = ref(true);
+let pendingUpdate: Update | null = null;
 
 // Playback state
 const audioRef = ref<HTMLAudioElement | null>(null);
@@ -2308,6 +2320,82 @@ async function handleUpdateYtDlp() {
   }
 }
 
+async function handleCheckAppUpdate(silent = false) {
+  if (checkingUpdate.value || installingUpdate.value) return;
+  checkingUpdate.value = true;
+  if (!silent) {
+    updateStatusOk.value = true;
+    updateStatusText.value = '正在检查更新...';
+  }
+  try {
+    const update = await check();
+    if (update) {
+      pendingUpdate = update;
+      updateStatusOk.value = true;
+      updateStatusText.value = `发现新版本 v${update.version}，点击「立即更新并重启」即可自动升级`;
+      showStatus(
+        `发现新版本 SoundSail v${update.version}`,
+        'info',
+        9000,
+        '立即更新',
+        () => { void handleInstallAppUpdate(); },
+      );
+    } else {
+      pendingUpdate = null;
+      if (!silent) {
+        updateStatusOk.value = true;
+        updateStatusText.value = `当前已是最新版本（v${appVersion.value}）`;
+        showStatus(`当前已是最新版本 v${appVersion.value}`, 'ok', 2400);
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      updateStatusOk.value = false;
+      updateStatusText.value = `检查更新失败：${String(err)}`;
+      showStatus(`检查更新失败：${String(err)}`, 'error', 5000);
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function handleInstallAppUpdate() {
+  if (!pendingUpdate || installingUpdate.value) return;
+  installingUpdate.value = true;
+  updateDownloadPct.value = 0;
+  updateStatusOk.value = true;
+  updateStatusText.value = `正在下载 v${pendingUpdate.version}...`;
+  try {
+    let totalBytes = 0;
+    let downloadedBytes = 0;
+    await pendingUpdate.downloadAndInstall((event) => {
+      if (event.event === 'Started') {
+        totalBytes = event.data.contentLength ?? 0;
+        downloadedBytes = 0;
+        updateDownloadPct.value = 0;
+      } else if (event.event === 'Progress') {
+        downloadedBytes += event.data.chunkLength;
+        if (totalBytes > 0) {
+          updateDownloadPct.value = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
+          updateStatusText.value = `正在下载 v${pendingUpdate?.version ?? ''}（${updateDownloadPct.value}%）...`;
+        } else {
+          updateStatusText.value = `正在下载更新（${(downloadedBytes / 1024 / 1024).toFixed(1)} MB）...`;
+        }
+      } else if (event.event === 'Finished') {
+        updateDownloadPct.value = 100;
+        updateStatusText.value = '下载完成，正在安装并重启应用...';
+      }
+    });
+    await relaunch();
+  } catch (err) {
+    updateStatusOk.value = false;
+    updateStatusText.value = `更新失败：${String(err)}`;
+    showStatus(`更新失败：${String(err)}`, 'error', 6500);
+  } finally {
+    installingUpdate.value = false;
+  }
+}
+
 async function handleSaveSettings() {
   settings.cacheTtlHours = Math.max(1, Math.min(168, Number(settings.cacheTtlHours) || 6));
   savingSettings.value = true;
@@ -2421,6 +2509,8 @@ onMounted(async () => {
   void refreshCacheCount();
   void refreshAccountStatus();
   void handleCheckYtDlp(true);
+  void getVersion().then((v) => { appVersion.value = v; }).catch(() => {});
+  window.setTimeout(() => { void handleCheckAppUpdate(true); }, 6000);
   await loadDiscover(false);
   syncTrayStatus();
 
@@ -4032,6 +4122,38 @@ onUnmounted(() => {
                   </button>
                 </div>
                 <div v-if="ytDlpStatus" :class="ytDlpStatus.ok ? 'hint-ok' : 'hint-err'">{{ ytDlpStatus.text }}</div>
+              </div>
+
+              <div class="settings-card">
+                <div class="settings-card-title">
+                  <span>版本与自动更新</span>
+                  <span class="section-sub">当前版本 v{{ appVersion }}</span>
+                </div>
+                <div class="settings-card-desc">
+                  支持从 GitHub Releases 自动检查签名更新包，一键下载、校验、覆盖安装并自动重启。
+                </div>
+                <div class="settings-row">
+                  <button
+                    class="btn btn-sm"
+                    type="button"
+                    :disabled="checkingUpdate || installingUpdate"
+                    @click="handleCheckAppUpdate(false)"
+                  >
+                    {{ checkingUpdate ? '检查中...' : '检查更新' }}
+                  </button>
+                  <button
+                    v-if="pendingUpdate"
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    :disabled="installingUpdate"
+                    @click="handleInstallAppUpdate"
+                  >
+                    {{ installingUpdate ? `更新中 ${updateDownloadPct}%` : '立即更新并重启' }}
+                  </button>
+                </div>
+                <div v-if="updateStatusText" :class="updateStatusOk ? 'hint-ok' : 'hint-err'">
+                  {{ updateStatusText }}
+                </div>
               </div>
             </div>
           </section>
