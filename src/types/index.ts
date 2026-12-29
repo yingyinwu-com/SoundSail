@@ -1,6 +1,9 @@
 export type AudioSource = 'bilibili' | 'youtube';
 export type PlayMode = 'order' | 'loop' | 'shuffle';
 export type ThemeMode = 'system' | 'dark' | 'light';
+export type StartupPlayMode = 'resume' | 'random';
+export type SearchSort = 'relevance' | 'latest' | 'popular' | 'duration_desc' | 'duration_asc';
+export type SearchDurationFilter = 'all' | 'short' | 'medium' | 'long';
 
 export interface AppSettings {
   ytDlpPath: string;
@@ -23,6 +26,18 @@ export interface AppSettings {
   shortcutLyric: string;
   youtubeFallbackApi: string;
   youtubeAutoBiliFallback: boolean;
+  startupPlayMode: StartupPlayMode;
+  firstRunTrackUrl: string;
+  firstRunPlayed: boolean;
+  lastTrack?: Track | null;
+  lastPosition: number;
+}
+
+export interface SearchResultPage {
+  tracks: Track[];
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
 }
 
 export interface Track {

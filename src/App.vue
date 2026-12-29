@@ -69,6 +69,7 @@ import {
   saveSettings,
   searchManualLyrics,
   searchTracks,
+  searchTracksPaged,
   setLyricLocked,
   startDownload,
   syncBiliLoginCookies,
@@ -97,6 +98,8 @@ import type {
   LyricStylePayload,
   Playlist,
   PlayMode,
+  SearchDurationFilter,
+  SearchSort,
   ThemeMode,
   Track,
   YtDeviceCode,
@@ -242,6 +245,36 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 const showSearchHistory = ref(false);
 const searching = ref(false);
 const searchResults = ref<Track[]>([]);
+const searchPage = ref(1);
+const searchHasMore = ref(false);
+const searchSort = ref<SearchSort>('relevance');
+const searchDurationFilter = ref<SearchDurationFilter>('all');
+const lastSearchedQuery = ref('');
+const showSortDropdown = ref(false);
+const showDurationDropdown = ref(false);
+const showBiliBrowserMenu = ref(false);
+
+const SEARCH_SORT_OPTIONS: { value: SearchSort; label: string }[] = [
+  { value: 'relevance', label: '综合相关' },
+  { value: 'latest', label: '最新发布' },
+  { value: 'popular', label: '最多播放' },
+  { value: 'duration_desc', label: '时长最长' },
+  { value: 'duration_asc', label: '时长最短' },
+];
+
+const SEARCH_DURATION_OPTIONS: { value: SearchDurationFilter; label: string }[] = [
+  { value: 'all', label: '全部时长' },
+  { value: 'short', label: '4分钟内' },
+  { value: 'medium', label: '4-20分钟' },
+  { value: 'long', label: '20分钟以上' },
+];
+
+const currentSortLabel = computed(
+  () => SEARCH_SORT_OPTIONS.find((o) => o.value === searchSort.value)?.label ?? '综合相关',
+);
+const currentDurationLabel = computed(
+  () => SEARCH_DURATION_OPTIONS.find((o) => o.value === searchDurationFilter.value)?.label ?? '全部时长',
+);
 
 const newKeyword = ref('');
 const toasts = ref<ToastItem[]>([]);
@@ -316,7 +349,18 @@ const settings = reactive<AppSettings>({
   shortcutLyric: 'Ctrl+Alt+L',
   youtubeFallbackApi: '',
   youtubeAutoBiliFallback: true,
+  startupPlayMode: 'resume',
+  firstRunTrackUrl: 'BV1ku2KzWEas',
+  firstRunPlayed: false,
+  lastTrack: null,
+  lastPosition: 0,
 });
+type ShortcutField = 'shortcutPlayPause' | 'shortcutPrev' | 'shortcutNext' | 'shortcutLyric';
+const recordingShortcut = ref<ShortcutField | null>(null);
+let lastSavedPosAt = 0;
+let pendingResumePosition: number | null = null;
+let pausedAtMs: number | null = null;
+const LONG_PAUSE_REFRESH_MS = 15 * 60 * 1000;
 const manualBiliCookie = ref('');
 const showManualBiliCookie = ref(false);
 const savingBiliCookie = ref(false);
@@ -362,6 +406,10 @@ function toggleLrcPopover() {
 function closeAllPopovers() {
   showQueueDrawer.value = false;
   showEpisodesPopover.value = false;
+  showSearchHistory.value = false;
+  showSortDropdown.value = false;
+  showDurationDropdown.value = false;
+  showBiliBrowserMenu.value = false;
   closeCtxMenu();
 }
 
@@ -656,7 +704,7 @@ function clearAllSearchHistory() {
 function useHistorySearch(term: string) {
   searchQuery.value = term;
   showSearchHistory.value = false;
-  void handleSearch();
+  void handleSearch(true);
 }
 
 // Multi-part episodes (Bilibili)
@@ -834,10 +882,8 @@ async function handleSyncBiliWindowLogin() {
   }
 }
 
-async function handleImportBiliBrowser(event: Event) {
-  const select = event.target as HTMLSelectElement;
-  const browser = select.value;
-  select.value = '';
+async function handleImportBiliBrowser(browser: string) {
+  showBiliBrowserMenu.value = false;
   if (!browser) return;
   biliBrowserImporting.value = true;
   try {
@@ -1057,7 +1103,49 @@ function setupMediaSessionHandlers() {
   }
 }
 
+function formatCapturedShortcut(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(key)) return null;
+
+  const mods: string[] = [];
+  if (e.ctrlKey || e.metaKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+
+  let mainKey = key;
+  if (key === ' ') mainKey = 'Space';
+  else if (key === 'ArrowLeft') mainKey = 'Left';
+  else if (key === 'ArrowRight') mainKey = 'Right';
+  else if (key === 'ArrowUp') mainKey = 'Up';
+  else if (key === 'ArrowDown') mainKey = 'Down';
+  else if (key.length === 1) mainKey = key.toUpperCase();
+
+  return [...mods, mainKey].join('+');
+}
+
 function handleGlobalKeydown(e: KeyboardEvent) {
+  if (recordingShortcut.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    const field = recordingShortcut.value;
+    if (e.key === 'Escape') {
+      recordingShortcut.value = null;
+      return;
+    }
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      settings[field] = '';
+      recordingShortcut.value = null;
+      return;
+    }
+    const combo = formatCapturedShortcut(e);
+    if (combo) {
+      settings[field] = combo;
+      recordingShortcut.value = null;
+      showStatus(`已录入快捷键：${combo}，点击「保存设置」生效`, 'info', 2200);
+    }
+    return;
+  }
+
   const target = e.target as HTMLElement | null;
   const tag = target?.tagName ?? '';
   const isEditing =
@@ -1323,20 +1411,33 @@ async function handleLoadLocalLrc() {
 }
 
 // Search & playback
-async function handleSearch() {
-  const q = searchQuery.value.trim();
+async function handleSearch(resetPage = true) {
+  const q = (resetPage ? searchQuery.value : lastSearchedQuery.value || searchQuery.value).trim();
   showSearchHistory.value = false;
+  showSortDropdown.value = false;
+  showDurationDropdown.value = false;
   if (!q) return;
-  recordSearchHistory(q);
+  if (resetPage) {
+    searchPage.value = 1;
+    lastSearchedQuery.value = q;
+    recordSearchHistory(q);
+  }
   view.value = 'search';
   searching.value = true;
   try {
-    const tracks = await searchTracks(q, searchSource.value);
-    searchResults.value = tracks;
-    if (tracks.length === 0) {
-      showStatus('未找到匹配结果，可更换关键词或直接粘贴视频链接', 'info');
-    } else if (tracks.length === 1 && detectedSource.value !== null) {
-      await playTrackFromList(tracks[0], tracks);
+    const res = await searchTracksPaged(
+      q,
+      searchSource.value,
+      searchPage.value,
+      searchSort.value,
+      searchDurationFilter.value,
+    );
+    searchResults.value = res.tracks;
+    searchHasMore.value = res.hasMore;
+    if (res.tracks.length === 0) {
+      showStatus('未找到匹配结果，可更换关键词或调整筛选条件', 'info');
+    } else if (resetPage && res.tracks.length === 1 && detectedSource.value !== null) {
+      await playTrackFromList(res.tracks[0], res.tracks);
     }
   } catch (err) {
     showStatus(String(err), 'error', 6500);
@@ -1345,9 +1446,36 @@ async function handleSearch() {
   }
 }
 
+function changeSearchPage(delta: number) {
+  const next = searchPage.value + delta;
+  if (next < 1) return;
+  if (delta > 0 && !searchHasMore.value) return;
+  searchPage.value = next;
+  void handleSearch(false);
+}
+
+function selectSearchSort(val: SearchSort) {
+  searchSort.value = val;
+  showSortDropdown.value = false;
+  if (lastSearchedQuery.value.trim()) {
+    void handleSearch(true);
+  }
+}
+
+function selectSearchDuration(val: SearchDurationFilter) {
+  searchDurationFilter.value = val;
+  showDurationDropdown.value = false;
+  if (lastSearchedQuery.value.trim()) {
+    void handleSearch(true);
+  }
+}
+
 function clearSearch() {
   searchQuery.value = '';
+  lastSearchedQuery.value = '';
   searchResults.value = [];
+  searchPage.value = 1;
+  searchHasMore.value = false;
   searchInputRef.value?.focus();
 }
 
@@ -1651,11 +1779,32 @@ async function playCurrentTrack(track: Track, forceRefresh = false) {
     if (audio) {
       audio.src = resolved.playableUrl;
       audio.volume = settings.volume;
+      if (pendingResumePosition !== null && pendingResumePosition > 1) {
+        const resumeAt = pendingResumePosition;
+        pendingResumePosition = null;
+        audio.addEventListener(
+          'loadedmetadata',
+          () => {
+            if (audio.duration && resumeAt < audio.duration - 3) {
+              audio.currentTime = resumeAt;
+              currentTime.value = resumeAt;
+              updateActiveLyric(resumeAt);
+            }
+          },
+          { once: true },
+        );
+      } else {
+        pendingResumePosition = null;
+      }
       await audio.play();
       isPlaying.value = true;
       updateMediaSessionPlaybackState();
       updateMediaSessionPosition();
     }
+    settings.lastTrack = resolved.track;
+    settings.lastPosition = currentTime.value || 0;
+    lastSavedPosAt = Date.now();
+    void persistSettings();
     void refreshCacheCount();
     void recordPlayHistory(resolved.track)
       .then((h) => {
@@ -1666,29 +1815,44 @@ async function playCurrentTrack(track: Track, forceRefresh = false) {
       void appendMoreRoamTracks();
     }
     const prefix = resolved.isLocal ? '离线播放：' : resolved.fromCache ? '命中缓存：' : '纯音频播放：';
-    showStatus(`${prefix}${resolved.track.title}`, 'ok', 2400);
+    if (!forceRefresh) {
+      showStatus(`${prefix}${resolved.track.title}`, 'ok', 2200);
+    }
   } catch (err) {
     if (currentTrack.value?.id === workingTrack.id) {
+      const msg = String(err);
+      const isSourceErr =
+        msg.includes('NotSupportedError') ||
+        msg.includes('no supported source') ||
+        msg.includes('MEDIA_ERR');
+      if (isSourceErr && !isLocalPlaying.value && !forceRefresh && !retriedCurrentTrack) {
+        retriedCurrentTrack = true;
+        pendingResumePosition = currentTime.value > 1 ? currentTime.value : pendingResumePosition;
+        await playCurrentTrack(workingTrack, true);
+        return;
+      }
       isPlaying.value = false;
       updateMediaSessionPlaybackState();
-      const msg = String(err);
+      const friendlyMsg = isSourceErr
+        ? '音频源已失效或格式不支持，请点击重播或切换音源'
+        : msg;
       const isYtBot = workingTrack.source === 'youtube' && (msg.includes('人机验证') || msg.includes('登录') || msg.includes('设备码'));
       if (isYtBot && settings.youtubeAutoBiliFallback) {
         const switched = await playOnBilibiliFallback(workingTrack, true);
         if (switched) return;
       }
       if (isYtBot) {
-        showStatus(msg, 'error', 9000, '用 B站同曲播', () => {
+        showStatus(friendlyMsg, 'error', 9000, '用 B站同曲播', () => {
           void playOnBilibiliFallback(workingTrack, false);
         });
       } else {
         const isAuthIssue = msg.includes('登录') || msg.includes('账号') || msg.includes('验证');
         showStatus(
-          msg,
+          friendlyMsg,
           'error',
           8500,
-          isAuthIssue ? '去账号页' : undefined,
-          isAuthIssue ? () => { view.value = 'accounts'; } : undefined,
+          isAuthIssue ? '去设置登录' : '换源',
+          isAuthIssue ? () => { view.value = 'settings'; } : () => { openMatchModal(workingTrack); },
         );
       }
     }
@@ -1814,16 +1978,44 @@ async function togglePlay() {
   }
   if (!audio) return;
   if (audio.paused) {
+    const pausedTooLong = pausedAtMs !== null && Date.now() - pausedAtMs > LONG_PAUSE_REFRESH_MS;
+    const needsRefresh =
+      !isLocalPlaying.value &&
+      (pausedTooLong || audio.error !== null || audio.readyState === 0 || !audio.currentSrc);
+
+    if (needsRefresh) {
+      const resumePos = currentTime.value || audio.currentTime || 0;
+      pendingResumePosition = resumePos > 1 ? resumePos : null;
+      pausedAtMs = null;
+      retriedCurrentTrack = true;
+      await playCurrentTrack(currentTrack.value, true);
+      return;
+    }
+
     try {
       await audio.play();
+      pausedAtMs = null;
       isPlaying.value = true;
       updateMediaSessionPlaybackState();
     } catch (err) {
+      // 暂停过久或直链失效时自动静默刷新直链并从断点恢复
+      if (!isLocalPlaying.value) {
+        const resumePos = currentTime.value || audio.currentTime || 0;
+        pendingResumePosition = resumePos > 1 ? resumePos : null;
+        pausedAtMs = null;
+        retriedCurrentTrack = true;
+        await playCurrentTrack(currentTrack.value, true);
+        return;
+      }
       showStatus(`无法继续播放：${String(err)}`, 'error');
     }
   } else {
     audio.pause();
+    pausedAtMs = Date.now();
     isPlaying.value = false;
+    settings.lastTrack = currentTrack.value;
+    settings.lastPosition = currentTime.value || audio.currentTime || 0;
+    void persistSettings();
     updateMediaSessionPlaybackState();
   }
 }
@@ -1875,6 +2067,13 @@ function handleTimeUpdate() {
   currentTime.value = audio.currentTime || 0;
   updateActiveLyric(currentTime.value);
   updateMediaSessionPosition();
+  const now = Date.now();
+  if (currentTrack.value && now - lastSavedPosAt > 10000) {
+    lastSavedPosAt = now;
+    settings.lastTrack = currentTrack.value;
+    settings.lastPosition = currentTime.value;
+    void persistSettings();
+  }
 }
 
 function handleLoadedMetadata() {
@@ -1889,9 +2088,11 @@ function handleLoadedMetadata() {
 function handleAudioError() {
   const track = currentTrack.value;
   if (!track) return;
-  if (fromCache.value && !isLocalPlaying.value && !retriedCurrentTrack) {
+  // 非本地离线文件时，自动静默强制重解析一次并从当前断点恢复，避免弹窗打扰
+  if (!isLocalPlaying.value && !retriedCurrentTrack) {
     retriedCurrentTrack = true;
-    showStatus('直链可能已过期，正在自动重新解析...', 'info', 2500);
+    const resumePos = currentTime.value > 1 ? currentTime.value : 0;
+    pendingResumePosition = resumePos > 1 ? resumePos : null;
     void playCurrentTrack(track, true);
     return;
   }
@@ -1899,12 +2100,15 @@ function handleAudioError() {
   updateMediaSessionPlaybackState();
   showStatus(
     track.source === 'youtube'
-      ? 'YouTube 音频流加载失败，请确认代理可用或前往「账号」使用设备码授权登录'
-      : '音频流加载失败，请检查网络或前往「账号」登录 B站',
+      ? 'YouTube 音频流加载失败，请确认代理可用或前往「设置」登录授权'
+      : '音频流加载失败，请检查网络或尝试换源',
     'error',
-    7500,
-    '检查账号',
-    () => { view.value = 'accounts'; },
+    7000,
+    track.source === 'youtube' ? '检查设置' : '换源',
+    () => {
+      if (track.source === 'youtube') view.value = 'settings';
+      else openMatchModal(track);
+    },
   );
 }
 
@@ -2079,13 +2283,13 @@ async function handleDownloadYtDlp() {
   }
 }
 
-async function handleCheckYtDlp() {
-  ytDlpStatus.value = null;
+async function handleCheckYtDlp(silent = false) {
+  if (!silent) ytDlpStatus.value = null;
   try {
     const info = await checkYtDlp(settings.ytDlpPath);
-    ytDlpStatus.value = { ok: true, text: `可用（${info}）` };
+    ytDlpStatus.value = { ok: true, text: `已配置 · ${info}` };
   } catch (err) {
-    ytDlpStatus.value = { ok: false, text: String(err) };
+    if (!silent) ytDlpStatus.value = { ok: false, text: String(err) };
   }
 }
 
@@ -2216,8 +2420,41 @@ onMounted(async () => {
   window.addEventListener('scroll', closeCtxMenu, true);
   void refreshCacheCount();
   void refreshAccountStatus();
-  void loadDiscover(false);
+  void handleCheckYtDlp(true);
+  await loadDiscover(false);
   syncTrayStatus();
+
+  // Startup playback policy: first-run preset link > resume > random
+  void (async () => {
+    try {
+      const presetUrl = (settings.firstRunTrackUrl || '').trim();
+      if (!settings.firstRunPlayed && presetUrl) {
+        settings.firstRunPlayed = true;
+        void persistSettings();
+        const tracks = await searchTracks(presetUrl, 'bilibili');
+        if (tracks.length > 0) {
+          await playTrackFromList(tracks[0], tracks);
+          return;
+        }
+      }
+      if (settings.startupPlayMode === 'resume') {
+        const resumeTrack = settings.lastTrack ?? playHistory.value[0] ?? null;
+        if (resumeTrack) {
+          pendingResumePosition = settings.lastTrack ? (settings.lastPosition || 0) : 0;
+          const list = playHistory.value.length > 0 ? playHistory.value : [resumeTrack];
+          await playTrackFromList(resumeTrack, list);
+        }
+      } else if (settings.startupPlayMode === 'random') {
+        const pool = discoverResults.value.length > 0 ? discoverResults.value : playHistory.value;
+        if (pool.length > 0) {
+          const picked = pool[Math.floor(Math.random() * pool.length)];
+          await playTrackFromList(picked, pool);
+        }
+      }
+    } catch {
+      pendingResumePosition = null;
+    }
+  })();
 
   unlisteners.push(
     await listen<string>('tray-action', (event) => {
@@ -2411,13 +2648,13 @@ onUnmounted(() => {
         </div>
 
         <div class="sidebar-bottom">
-          <div class="account-card-btn" :class="{ active: view === 'accounts' }" @click="view = 'accounts'">
+          <div class="account-card-btn" :class="{ active: view === 'settings' }" @click="view = 'settings'">
             <div class="avatar-circle">
               <img v-if="account.bili.face" :src="account.bili.face" alt="" referrerpolicy="no-referrer" />
               <span v-else>{{ account.bili.loggedIn ? account.bili.uname.slice(0, 1) : '账' }}</span>
             </div>
             <div class="account-card-info">
-              <div class="account-card-name">{{ account.bili.loggedIn ? account.bili.uname : '账号登录' }}</div>
+              <div class="account-card-name">{{ account.bili.loggedIn ? account.bili.uname : '账号与设置' }}</div>
               <div class="account-card-sub">
                 <span :class="{ 'dot-ok': account.bili.loggedIn }">B站{{ account.bili.loggedIn ? '已连' : '未连' }}</span>
                 <span :class="{ 'dot-ok': ytSignedIn }">YT{{ ytSignedIn ? '已连' : '免登' }}</span>
@@ -2449,21 +2686,22 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <form class="search-bar search-page-bar" @submit.prevent="handleSearch">
+            <form class="search-bar search-page-bar" @submit.prevent="handleSearch(true)">
               <div class="source-switch">
-                <button type="button" class="source-pill bili" :class="{ active: searchSource === 'bilibili' }" @click="searchSource = 'bilibili'">
+                <button type="button" class="source-pill bili" :class="{ active: searchSource === 'bilibili' }" @click="searchSource = 'bilibili'; if (lastSearchedQuery) handleSearch(true)">
                   B站
                 </button>
-                <button type="button" class="source-pill yt" :class="{ active: searchSource === 'youtube' }" @click="searchSource = 'youtube'">
+                <button type="button" class="source-pill yt" :class="{ active: searchSource === 'youtube' }" @click="searchSource = 'youtube'; if (lastSearchedQuery) handleSearch(true)">
                   YouTube
                 </button>
               </div>
-              <div class="search-input-wrap">
+              <div class="search-input-wrap" @click.stop>
                 <input
                   ref="searchInputRef"
                   v-model="searchQuery"
                   class="input"
                   placeholder="输入歌名、歌手，或粘贴 BV 号 / B站链接 / YouTube 链接"
+                  @focus="showSearchHistory = settings.searchHistory.length > 0"
                 />
                 <span v-if="detectedSource" class="detect-tag" :class="detectedSource">
                   {{ detectedSource === 'bilibili' ? 'B站' : 'YT' }}
@@ -2471,6 +2709,27 @@ onUnmounted(() => {
                 <button v-if="searchQuery" type="button" class="search-clear-btn" title="清空" @click="clearSearch">
                   ×
                 </button>
+
+                <div
+                  v-if="showSearchHistory && settings.searchHistory.length > 0"
+                  class="search-history-dropdown"
+                >
+                  <div class="search-history-dd-head">
+                    <span>最近搜索</span>
+                    <button type="button" class="icon-mini-btn" style="width: auto; padding: 0 6px" @click="clearAllSearchHistory">
+                      清空
+                    </button>
+                  </div>
+                  <div
+                    v-for="term in settings.searchHistory"
+                    :key="term"
+                    class="search-history-dd-item"
+                    @click="useHistorySearch(term)"
+                  >
+                    <span class="text-ellipsis">{{ term }}</span>
+                    <button type="button" title="删除" @click.stop="removeSearchHistoryItem(term)">×</button>
+                  </div>
+                </div>
               </div>
               <button class="btn btn-primary" type="submit" :disabled="searching">
                 <span v-if="searching" class="spinner" />
@@ -2478,24 +2737,60 @@ onUnmounted(() => {
               </button>
             </form>
 
-            <div v-if="settings.searchHistory.length > 0" class="search-history-section">
-              <div class="search-history-head">
-                <span>最近搜索</span>
-                <button type="button" class="icon-mini-btn" style="width: auto; padding: 0 6px" @click="clearAllSearchHistory">
-                  清空
-                </button>
-              </div>
-              <div class="search-history-tags">
-                <span
-                  v-for="term in settings.searchHistory"
-                  :key="term"
-                  class="search-history-chip"
-                  @click="useHistorySearch(term)"
+            <div class="search-filter-bar">
+              <div class="custom-select" @click.stop>
+                <button
+                  type="button"
+                  class="custom-select-trigger"
+                  :class="{ open: showSortDropdown }"
+                  @click="showSortDropdown = !showSortDropdown; showDurationDropdown = false"
                 >
-                  <span>{{ term }}</span>
-                  <button type="button" title="删除" @click.stop="removeSearchHistoryItem(term)">×</button>
-                </span>
+                  <span class="custom-select-label">排序：{{ currentSortLabel }}</span>
+                  <span class="custom-select-arrow">▾</span>
+                </button>
+                <div v-if="showSortDropdown" class="custom-select-panel">
+                  <button
+                    v-for="opt in SEARCH_SORT_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    class="custom-select-option"
+                    :class="{ active: searchSort === opt.value }"
+                    @click="selectSearchSort(opt.value)"
+                  >
+                    <span>{{ opt.label }}</span>
+                    <Check v-if="searchSort === opt.value" :size="13" />
+                  </button>
+                </div>
               </div>
+
+              <div class="custom-select" @click.stop>
+                <button
+                  type="button"
+                  class="custom-select-trigger"
+                  :class="{ open: showDurationDropdown }"
+                  @click="showDurationDropdown = !showDurationDropdown; showSortDropdown = false"
+                >
+                  <span class="custom-select-label">时长：{{ currentDurationLabel }}</span>
+                  <span class="custom-select-arrow">▾</span>
+                </button>
+                <div v-if="showDurationDropdown" class="custom-select-panel">
+                  <button
+                    v-for="opt in SEARCH_DURATION_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    class="custom-select-option"
+                    :class="{ active: searchDurationFilter === opt.value }"
+                    @click="selectSearchDuration(opt.value)"
+                  >
+                    <span>{{ opt.label }}</span>
+                    <Check v-if="searchDurationFilter === opt.value" :size="13" />
+                  </button>
+                </div>
+              </div>
+
+              <span v-if="searchResults.length > 0" class="section-sub" style="margin-left: auto">
+                第 {{ searchPage }} 页 · 本页 {{ searchResults.length }} 首
+              </span>
             </div>
 
             <div v-if="searching" class="empty-state">
@@ -2570,6 +2865,15 @@ onUnmounted(() => {
                     </select>
                   </div>
                 </div>
+              </div>
+              <div v-if="searchPage > 1 || searchHasMore" class="pagination-bar">
+                <button class="btn btn-sm" type="button" :disabled="searchPage <= 1 || searching" @click="changeSearchPage(-1)">
+                  上一页
+                </button>
+                <span class="section-sub">第 {{ searchPage }} 页</span>
+                <button class="btn btn-sm" type="button" :disabled="!searchHasMore || searching" @click="changeSearchPage(1)">
+                  下一页
+                </button>
               </div>
             </div>
           </section>
@@ -3379,145 +3683,12 @@ onUnmounted(() => {
             </div>
           </section>
 
-          <!-- Accounts View -->
-          <section v-else-if="view === 'accounts'">
-            <div class="section-header">
-              <div>
-                <h1 class="section-title">账号登录</h1>
-                <div class="section-sub">多种免手填方式：B站支持扫码 / 手机号窗口 / 浏览器导入；YouTube 默认免登录，也支持设备码授权</div>
-              </div>
-            </div>
-
-            <div class="settings-grid">
-              <!-- Bilibili Card -->
-              <div class="settings-card">
-                <div class="settings-card-title">
-                  <span>B站账号</span>
-                  <span :class="account.bili.loggedIn ? 'hint-ok' : 'section-sub'">
-                    {{ account.bili.loggedIn ? '已登录' : '未登录' }}
-                  </span>
-                </div>
-                <div class="settings-card-desc">
-                  登录后可获取你的 B站系统推荐流（按关键词筛选听歌）、解锁高码率纯音频及官方 CC 字幕歌词。
-                </div>
-
-                <div v-if="account.bili.loggedIn" class="settings-row" style="justify-content: space-between">
-                  <div class="account-profile">
-                    <div class="avatar-circle">
-                      <img v-if="account.bili.face" :src="account.bili.face" alt="" referrerpolicy="no-referrer" />
-                      <span v-else>{{ account.bili.uname.slice(0, 1) }}</span>
-                    </div>
-                    <div>
-                      <div style="font-weight: 600">{{ account.bili.uname }}</div>
-                      <div class="section-sub">UID：{{ account.bili.mid }}</div>
-                    </div>
-                  </div>
-                  <button class="btn btn-sm btn-danger" type="button" @click="handleBiliLogout">退出登录</button>
-                </div>
-
-                <template v-else>
-                  <div class="settings-row">
-                    <button class="btn btn-primary btn-sm" type="button" :disabled="qrLoading" @click="startBiliQrLogin">
-                      {{ qrDataUrl ? '刷新二维码' : '扫码登录' }}
-                    </button>
-                    <button class="btn btn-sm" type="button" @click="handleOpenBiliWindowLogin">
-                      手机号 / 密码登录
-                    </button>
-                    <button class="btn btn-sm" type="button" :disabled="biliSyncing" @click="handleSyncBiliWindowLogin">
-                      {{ biliSyncing ? '同步中...' : '同步窗口登录态' }}
-                    </button>
-                    <select class="select-mini" :disabled="biliBrowserImporting" value="" @change="handleImportBiliBrowser">
-                      <option value="">{{ biliBrowserImporting ? '读取中...' : '从浏览器导入...' }}</option>
-                      <option value="firefox">Firefox（推荐，支持直接读取）</option>
-                      <option value="edge">Edge（仅旧版，新版请扫码/弹窗）</option>
-                      <option value="chrome">Chrome（仅旧版，新版请扫码/弹窗）</option>
-                    </select>
-                  </div>
-                  <div v-if="qrDataUrl" class="qr-panel">
-                    <img :src="qrDataUrl" alt="B站登录二维码" class="qr-img" />
-                    <div>
-                      <div style="font-weight: 600; margin-bottom: 4px">{{ qrMessage }}</div>
-                      <div class="section-sub">打开手机哔哩哔哩 App → 我的 → 扫一扫</div>
-                    </div>
-                  </div>
-                </template>
-
-                <details class="advanced-fold" style="margin-top: 6px">
-                  <summary>手动设置 / 更新 B站 Cookie（高级备用）</summary>
-                  <div class="settings-row">
-                    <textarea
-                      v-if="showManualBiliCookie"
-                      v-model="manualBiliCookie"
-                      class="input textarea"
-                      placeholder="粘贴包含 SESSDATA=...; buvid3=...; 的 B站 Cookie"
-                    />
-                    <input
-                      v-else
-                      v-model="manualBiliCookie"
-                      type="password"
-                      class="input"
-                      placeholder="粘贴包含 SESSDATA=...; buvid3=...; 的 B站 Cookie"
-                    />
-                    <button class="btn btn-sm" type="button" @click="showManualBiliCookie = !showManualBiliCookie">
-                      {{ showManualBiliCookie ? '隐藏' : '显示' }}
-                    </button>
-                    <button class="btn btn-primary btn-sm" type="button" :disabled="savingBiliCookie" @click="handleSaveManualBiliCookie">
-                      {{ savingBiliCookie ? '验证中...' : '保存并验证' }}
-                    </button>
-                  </div>
-                </details>
-              </div>
-
-              <!-- YouTube Card -->
-              <div class="settings-card">
-                <div class="settings-card-title">
-                  <span>YouTube 账号（可选）</span>
-                  <span :class="ytSignedIn ? 'hint-ok' : 'section-sub'">
-                    {{ account.youtubeOauthSignedIn ? '已设备码授权' : account.youtubeHasCookies ? '已窗口同步' : '免登录直连中' }}
-                  </span>
-                </div>
-                <div class="settings-card-desc">
-                  若当前网络出口触发人机验证，推荐点击「打开官方登录窗」完成登录后再点「同步窗口登录态」，即可生成有效凭证配合 yt-dlp 播放（设备码授权仅作为备用）。
-                </div>
-
-                <div v-if="ytDevice" class="device-code-box">
-                  <div>
-                    <div class="section-sub">在浏览器打开激活页输入此 8 位授权码：</div>
-                    <div class="device-code-value">{{ ytDevice.userCode }}</div>
-                    <div class="section-sub" style="margin-top: 4px">{{ ytDeviceMsg }}</div>
-                  </div>
-                  <div class="header-actions">
-                    <button class="btn btn-primary btn-sm" type="button" @click="openExternalUrl(ytDevice.verificationUrl)">
-                      重新打开激活页
-                    </button>
-                    <button class="btn btn-sm" type="button" @click="stopYtDevicePolling(); ytDevice = null">取消</button>
-                  </div>
-                </div>
-
-                <div class="settings-row">
-                  <button class="btn btn-primary btn-sm" type="button" @click="handleOpenYoutubeLogin">
-                    打开官方登录窗（推荐）
-                  </button>
-                  <button class="btn btn-sm" type="button" :disabled="ytSyncing" @click="handleSyncYoutubeCookies">
-                    {{ ytSyncing ? '同步中...' : '同步窗口登录态' }}
-                  </button>
-                  <button class="btn btn-sm" type="button" @click="startYtDeviceLogin">
-                    设备码授权（备用）
-                  </button>
-                  <button v-if="ytSignedIn" class="btn btn-sm btn-danger" type="button" @click="handleYoutubeLogout">
-                    清除登录态
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <!-- Settings View -->
+          <!-- Settings View (Accounts Merged at Top) -->
           <section v-else-if="view === 'settings'">
             <div class="section-header">
               <div>
                 <h1 class="section-title">设置</h1>
-                <div class="section-sub">外观、缓存时长、全局快捷键、代理与 yt-dlp 配置</div>
+                <div class="section-sub">账号登录、启动播放、外观与歌词、快捷键、代理与 yt-dlp 配置</div>
               </div>
               <button class="btn btn-primary btn-sm" type="button" :disabled="savingSettings" @click="handleSaveSettings">
                 {{ savingSettings ? '保存中...' : '保存设置' }}
@@ -3525,13 +3696,210 @@ onUnmounted(() => {
             </div>
 
             <div class="settings-grid">
+              <!-- Merged Accounts: Bilibili + YouTube -->
+              <div class="settings-row-split">
+                <div class="settings-card">
+                  <div class="settings-card-title">
+                    <span>B站账号</span>
+                    <span :class="account.bili.loggedIn ? 'hint-ok' : 'section-sub'">
+                      {{ account.bili.loggedIn ? '已登录' : '未登录' }}
+                    </span>
+                  </div>
+                  <div class="settings-card-desc">
+                    登录后可获取个性推荐流、高码率纯音频及官方 CC 字幕歌词。
+                  </div>
+
+                  <div v-if="account.bili.loggedIn" class="settings-row" style="justify-content: space-between">
+                    <div class="account-profile">
+                      <div class="avatar-circle">
+                        <img v-if="account.bili.face" :src="account.bili.face" alt="" referrerpolicy="no-referrer" />
+                        <span v-else>{{ account.bili.uname.slice(0, 1) }}</span>
+                      </div>
+                      <div>
+                        <div style="font-weight: 600">{{ account.bili.uname }}</div>
+                        <div class="section-sub">UID：{{ account.bili.mid }}</div>
+                      </div>
+                    </div>
+                    <button class="btn btn-sm btn-danger" type="button" @click="handleBiliLogout">退出登录</button>
+                  </div>
+
+                  <template v-else>
+                    <div class="settings-row">
+                      <button class="btn btn-primary btn-sm" type="button" :disabled="qrLoading" @click="startBiliQrLogin">
+                        {{ qrDataUrl ? '刷新二维码' : '扫码登录' }}
+                      </button>
+                      <button class="btn btn-sm" type="button" @click="handleOpenBiliWindowLogin">
+                        窗口登录
+                      </button>
+                      <button class="btn btn-sm" type="button" :disabled="biliSyncing" @click="handleSyncBiliWindowLogin">
+                        {{ biliSyncing ? '同步中...' : '同步态' }}
+                      </button>
+                      <div class="custom-select" @click.stop>
+                        <button
+                          type="button"
+                          class="custom-select-trigger"
+                          :class="{ open: showBiliBrowserMenu }"
+                          :disabled="biliBrowserImporting"
+                          @click="showBiliBrowserMenu = !showBiliBrowserMenu"
+                        >
+                          <span class="custom-select-label">{{ biliBrowserImporting ? '读取中...' : '浏览器导入' }}</span>
+                          <span class="custom-select-arrow">▾</span>
+                        </button>
+                        <div v-if="showBiliBrowserMenu" class="custom-select-panel">
+                          <button type="button" class="custom-select-option" @click="handleImportBiliBrowser('firefox')">
+                            <span>Firefox（推荐）</span>
+                          </button>
+                          <button type="button" class="custom-select-option" @click="handleImportBiliBrowser('edge')">
+                            <span>Edge（旧版）</span>
+                          </button>
+                          <button type="button" class="custom-select-option" @click="handleImportBiliBrowser('chrome')">
+                            <span>Chrome（旧版）</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    <div v-if="qrDataUrl" class="qr-panel">
+                      <img :src="qrDataUrl" alt="B站登录二维码" class="qr-img" />
+                      <div>
+                        <div style="font-weight: 600; margin-bottom: 4px">{{ qrMessage }}</div>
+                        <div class="section-sub">打开手机哔哩哔哩 App → 扫一扫</div>
+                      </div>
+                    </div>
+                  </template>
+
+                  <details class="advanced-fold" style="margin-top: 6px">
+                    <summary>手动设置 B站 Cookie（备用）</summary>
+                    <div class="settings-row">
+                      <textarea
+                        v-if="showManualBiliCookie"
+                        v-model="manualBiliCookie"
+                        class="input textarea"
+                        placeholder="粘贴包含 SESSDATA=...; buvid3=...; 的 B站 Cookie"
+                      />
+                      <input
+                        v-else
+                        v-model="manualBiliCookie"
+                        type="password"
+                        class="input"
+                        placeholder="粘贴包含 SESSDATA=...; buvid3=...; 的 B站 Cookie"
+                      />
+                      <button class="btn btn-sm" type="button" @click="showManualBiliCookie = !showManualBiliCookie">
+                        {{ showManualBiliCookie ? '隐藏' : '显示' }}
+                      </button>
+                      <button class="btn btn-primary btn-sm" type="button" :disabled="savingBiliCookie" @click="handleSaveManualBiliCookie">
+                        {{ savingBiliCookie ? '验证中...' : '保存验证' }}
+                      </button>
+                    </div>
+                  </details>
+                </div>
+
+                <div class="settings-card">
+                  <div class="settings-card-title">
+                    <span>YouTube 账号（可选）</span>
+                    <span :class="ytSignedIn ? 'hint-ok' : 'section-sub'">
+                      {{ account.youtubeOauthSignedIn ? '已设备码授权' : account.youtubeHasCookies ? '已窗口同步' : '免登录直连中' }}
+                    </span>
+                  </div>
+                  <div class="settings-card-desc">
+                    若网络出口触发人机验证，可点击「官方登录窗」在可见弹窗中亲自完成登录与验证，再点「同步窗口态」保存合法会话；程序不自动绕过人机校验。
+                  </div>
+
+                  <div v-if="ytDevice" class="device-code-box">
+                    <div>
+                      <div class="section-sub">在浏览器打开激活页输入此 8 位授权码：</div>
+                      <div class="device-code-value">{{ ytDevice.userCode }}</div>
+                      <div class="section-sub" style="margin-top: 4px">{{ ytDeviceMsg }}</div>
+                    </div>
+                    <div class="header-actions">
+                      <button class="btn btn-primary btn-sm" type="button" @click="openExternalUrl(ytDevice.verificationUrl)">
+                        重新打开激活页
+                      </button>
+                      <button class="btn btn-sm" type="button" @click="stopYtDevicePolling(); ytDevice = null">取消</button>
+                    </div>
+                  </div>
+
+                  <div class="settings-row">
+                    <button class="btn btn-primary btn-sm" type="button" @click="handleOpenYoutubeLogin">
+                      官方登录窗（推荐）
+                    </button>
+                    <button class="btn btn-sm" type="button" :disabled="ytSyncing" @click="handleSyncYoutubeCookies">
+                      {{ ytSyncing ? '同步中...' : '同步窗口态' }}
+                    </button>
+                    <button class="btn btn-sm" type="button" @click="startYtDeviceLogin">
+                      设备码授权
+                    </button>
+                    <button v-if="ytSignedIn" class="btn btn-sm btn-danger" type="button" @click="handleYoutubeLogout">
+                      清除登录态
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Startup Play Mode -->
               <div class="settings-card">
-                <div class="settings-card-title">界面主题</div>
-                <div class="settings-card-desc">默认跟随 Windows 系统深浅色设置，也可在顶部右侧按钮一键切换。</div>
+                <div class="settings-card-title">启动播放</div>
+                <div class="settings-card-desc">控制每次打开软件时的默认播放行为，默认为继续播放上次曲目与进度。</div>
                 <div class="theme-switch">
-                  <button type="button" class="theme-pill" :class="{ active: settings.theme === 'system' }" @click="setTheme('system')">跟随系统</button>
-                  <button type="button" class="theme-pill" :class="{ active: settings.theme === 'light' }" @click="setTheme('light')">浅色模式</button>
-                  <button type="button" class="theme-pill" :class="{ active: settings.theme === 'dark' }" @click="setTheme('dark')">深色模式</button>
+                  <button
+                    type="button"
+                    class="theme-pill"
+                    :class="{ active: settings.startupPlayMode === 'resume' }"
+                    @click="settings.startupPlayMode = 'resume'"
+                  >
+                    打开继续播放（默认）
+                  </button>
+                  <button
+                    type="button"
+                    class="theme-pill"
+                    :class="{ active: settings.startupPlayMode === 'random' }"
+                    @click="settings.startupPlayMode = 'random'"
+                  >
+                    随机播放
+                  </button>
+                </div>
+              </div>
+
+              <!-- Theme + Desktop Lyric side by side (50% each) -->
+              <div class="settings-row-split">
+                <div class="settings-card">
+                  <div class="settings-card-title">界面主题</div>
+                  <div class="settings-card-desc">默认跟随系统深浅色设置，实时响应切换。</div>
+                  <div class="theme-switch">
+                    <button type="button" class="theme-pill" :class="{ active: settings.theme === 'system' }" @click="setTheme('system')">跟随系统</button>
+                    <button type="button" class="theme-pill" :class="{ active: settings.theme === 'light' }" @click="setTheme('light')">浅色模式</button>
+                    <button type="button" class="theme-pill" :class="{ active: settings.theme === 'dark' }" @click="setTheme('dark')">深色模式</button>
+                  </div>
+                </div>
+
+                <div class="settings-card">
+                  <div class="settings-card-title">桌面歌词外观</div>
+                  <div class="settings-card-desc">调整悬浮桌面歌词字号与配色。</div>
+                  <div class="settings-row">
+                    <span class="section-sub">字号：{{ settings.lyricFontSize }}px</span>
+                    <input
+                      class="slider"
+                      style="max-width: 150px"
+                      type="range"
+                      min="18"
+                      max="40"
+                      step="1"
+                      :value="settings.lyricFontSize"
+                      :style="{ '--pct': `${((settings.lyricFontSize - 18) / 22) * 100}%` }"
+                      @input="applyLyricStyle(Number(($event.target as HTMLInputElement).value), settings.lyricColor)"
+                    />
+                    <div class="color-choice-group">
+                      <button
+                        v-for="item in LYRIC_PALETTE"
+                        :key="item.color"
+                        type="button"
+                        class="color-choice-btn"
+                        :class="{ active: settings.lyricColor === item.color }"
+                        :style="{ background: item.color }"
+                        :title="item.label"
+                        @click="applyLyricStyle(settings.lyricFontSize, item.color)"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -3572,24 +3940,52 @@ onUnmounted(() => {
                     <span>启用全局热键</span>
                   </label>
                 </div>
-                <div class="settings-card-desc">最小化到托盘或使用其他软件时也能控制播放，修改后点击右上角「保存设置」生效。</div>
+                <div class="settings-card-desc">点击任意按键框进入录制模式，直接按下目标组合键即可读取录入（Escape 取消，Backspace 清空）。修改后点击右上角「保存设置」生效。</div>
                 <div class="hotkey-grid">
-                  <label class="hotkey-field">
+                  <div class="hotkey-field">
                     <span>播放 / 暂停</span>
-                    <input v-model="settings.shortcutPlayPause" class="input input-sm" placeholder="Ctrl+Alt+P" />
-                  </label>
-                  <label class="hotkey-field">
+                    <button
+                      type="button"
+                      class="hotkey-capture-btn"
+                      :class="{ recording: recordingShortcut === 'shortcutPlayPause' }"
+                      @click="recordingShortcut = recordingShortcut === 'shortcutPlayPause' ? null : 'shortcutPlayPause'"
+                    >
+                      {{ recordingShortcut === 'shortcutPlayPause' ? '请按下快捷键...' : (settings.shortcutPlayPause || '点击录制') }}
+                    </button>
+                  </div>
+                  <div class="hotkey-field">
                     <span>上一首</span>
-                    <input v-model="settings.shortcutPrev" class="input input-sm" placeholder="Ctrl+Alt+Left" />
-                  </label>
-                  <label class="hotkey-field">
+                    <button
+                      type="button"
+                      class="hotkey-capture-btn"
+                      :class="{ recording: recordingShortcut === 'shortcutPrev' }"
+                      @click="recordingShortcut = recordingShortcut === 'shortcutPrev' ? null : 'shortcutPrev'"
+                    >
+                      {{ recordingShortcut === 'shortcutPrev' ? '请按下快捷键...' : (settings.shortcutPrev || '点击录制') }}
+                    </button>
+                  </div>
+                  <div class="hotkey-field">
                     <span>下一首</span>
-                    <input v-model="settings.shortcutNext" class="input input-sm" placeholder="Ctrl+Alt+Right" />
-                  </label>
-                  <label class="hotkey-field">
+                    <button
+                      type="button"
+                      class="hotkey-capture-btn"
+                      :class="{ recording: recordingShortcut === 'shortcutNext' }"
+                      @click="recordingShortcut = recordingShortcut === 'shortcutNext' ? null : 'shortcutNext'"
+                    >
+                      {{ recordingShortcut === 'shortcutNext' ? '请按下快捷键...' : (settings.shortcutNext || '点击录制') }}
+                    </button>
+                  </div>
+                  <div class="hotkey-field">
                     <span>显示 / 隐藏桌面歌词</span>
-                    <input v-model="settings.shortcutLyric" class="input input-sm" placeholder="Ctrl+Alt+L" />
-                  </label>
+                    <button
+                      type="button"
+                      class="hotkey-capture-btn"
+                      :class="{ recording: recordingShortcut === 'shortcutLyric' }"
+                      @click="recordingShortcut = recordingShortcut === 'shortcutLyric' ? null : 'shortcutLyric'"
+                    >
+                      {{ recordingShortcut === 'shortcutLyric' ? '请按下快捷键...' : (settings.shortcutLyric || '点击录制') }}
+                    </button>
+                  </div>
                 </div>
                 <div class="settings-row">
                   <button class="btn btn-sm" type="button" @click="resetDefaultShortcuts">恢复默认热键</button>
@@ -3617,14 +4013,17 @@ onUnmounted(() => {
               </div>
 
               <div class="settings-card">
-                <div class="settings-card-title">yt-dlp.exe 外置配置（按需下载）</div>
+                <div class="settings-card-title">
+                  <span>yt-dlp.exe 外置配置（按需下载）</span>
+                  <span v-if="ytDlpStatus?.ok" class="hint-ok" style="font-size: 11.5px; font-weight: 500">已配置</span>
+                </div>
                 <div class="settings-card-desc">
                   B站与 YouTube 听歌均优先使用原生纯音频直连，不依赖 yt-dlp；搜索 YouTube、音频下载及兜底解析时会使用此工具（会自动探测软件同级目录、`resources/yt-dlp.exe` 与系统 PATH）。
                 </div>
                 <div class="settings-row">
                   <input v-model="settings.ytDlpPath" class="input" placeholder="留空自动探测本地已有 yt-dlp.exe" />
                   <button class="btn btn-sm" type="button" @click="handlePickYtDlp">浏览</button>
-                  <button class="btn btn-sm" type="button" @click="handleCheckYtDlp">检测</button>
+                  <button class="btn btn-sm" type="button" @click="handleCheckYtDlp(false)">检测</button>
                   <button class="btn btn-primary btn-sm" type="button" :disabled="downloadingYtDlp" @click="handleDownloadYtDlp">
                     {{ downloadingYtDlp ? '下载中...' : '手动下载 yt-dlp.exe' }}
                   </button>
@@ -3633,36 +4032,6 @@ onUnmounted(() => {
                   </button>
                 </div>
                 <div v-if="ytDlpStatus" :class="ytDlpStatus.ok ? 'hint-ok' : 'hint-err'">{{ ytDlpStatus.text }}</div>
-              </div>
-
-              <div class="settings-card">
-                <div class="settings-card-title">桌面歌词外观</div>
-                <div class="settings-row">
-                  <span class="section-sub">字号：{{ settings.lyricFontSize }}px</span>
-                  <input
-                    class="slider"
-                    style="max-width: 200px"
-                    type="range"
-                    min="18"
-                    max="40"
-                    step="1"
-                    :value="settings.lyricFontSize"
-                    :style="{ '--pct': `${((settings.lyricFontSize - 18) / 22) * 100}%` }"
-                    @input="applyLyricStyle(Number(($event.target as HTMLInputElement).value), settings.lyricColor)"
-                  />
-                  <div class="color-choice-group">
-                    <button
-                      v-for="item in LYRIC_PALETTE"
-                      :key="item.color"
-                      type="button"
-                      class="color-choice-btn"
-                      :class="{ active: settings.lyricColor === item.color }"
-                      :style="{ background: item.color }"
-                      :title="item.label"
-                      @click="applyLyricStyle(settings.lyricFontSize, item.color)"
-                    />
-                  </div>
-                </div>
               </div>
             </div>
           </section>

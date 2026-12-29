@@ -7,7 +7,9 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::bili_wbi;
-use crate::models::{AppSettings, AppState, AudioSource, CachedAudio, ResolvedStream, Track};
+use crate::models::{
+    AppSettings, AppState, AudioSource, CachedAudio, ResolvedStream, SearchResultPage, Track,
+};
 use crate::proxy::DEFAULT_USER_AGENT;
 use crate::storage;
 use crate::yt_innertube;
@@ -352,6 +354,113 @@ pub async fn search_tracks(
     }
 }
 
+pub async fn search_tracks_paged(
+    state: Arc<AppState>,
+    query: String,
+    default_source: AudioSource,
+    page: u32,
+    sort: String,
+    duration_filter: String,
+) -> Result<SearchResultPage, String> {
+    let page = page.max(1);
+    let page_size = 20usize;
+    if query.trim().is_empty() {
+        return Ok(SearchResultPage {
+            tracks: Vec::new(),
+            page,
+            page_size,
+            has_more: false,
+        });
+    }
+
+    match parse_input_target(&query, &default_source) {
+        InputTarget::Url { .. } => {
+            let tracks = search_tracks(state, query, default_source).await?;
+            Ok(SearchResultPage {
+                tracks,
+                page: 1,
+                page_size,
+                has_more: false,
+            })
+        }
+        InputTarget::Search { keyword, source } => {
+            let (mut tracks, has_more) = match source {
+                AudioSource::Bilibili => {
+                    let order = match sort.as_str() {
+                        "latest" => "pubdate",
+                        "popular" => "click",
+                        _ => "totalrank",
+                    };
+                    let raw = search_bilibili_paged(&state, &keyword, page, order).await?;
+                    let more = raw.len() >= page_size;
+                    (raw, more)
+                }
+                AudioSource::Youtube => {
+                    let sp = match (sort.as_str(), duration_filter.as_str()) {
+                        ("latest", _) => Some("CAI%3D"),
+                        ("popular", _) => Some("CAM%3D"),
+                        (_, "short") => Some("EgIYAQ%3D%3D"),
+                        (_, "long") => Some("EgIYAg%3D%3D"),
+                        _ => None,
+                    };
+                    let target_limit = (page as usize) * page_size + 1;
+                    let all = match yt_innertube::search_youtube_web_sorted(
+                        &state,
+                        &keyword,
+                        target_limit.min(80),
+                        sp,
+                    )
+                    .await
+                    {
+                        Ok(t) if !t.is_empty() => t,
+                        _ => search_youtube(&state, &keyword, target_limit.min(60)).await?,
+                    };
+                    let start = ((page as usize) - 1) * page_size;
+                    if start >= all.len() {
+                        (Vec::new(), false)
+                    } else {
+                        let end = (start + page_size).min(all.len());
+                        let more = all.len() > end;
+                        (all[start..end].to_vec(), more)
+                    }
+                }
+            };
+
+            match duration_filter.as_str() {
+                "short" => tracks.retain(|t| t.duration.map(|d| d < 240.0).unwrap_or(true)),
+                "medium" => {
+                    tracks.retain(|t| t.duration.map(|d| (240.0..=1200.0).contains(&d)).unwrap_or(true))
+                }
+                "long" => tracks.retain(|t| t.duration.map(|d| d > 1200.0).unwrap_or(true)),
+                _ => {}
+            }
+
+            match sort.as_str() {
+                "duration_asc" => tracks.sort_by(|a, b| {
+                    a.duration
+                        .unwrap_or(f64::MAX)
+                        .partial_cmp(&b.duration.unwrap_or(f64::MAX))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "duration_desc" => tracks.sort_by(|a, b| {
+                    b.duration
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.duration.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                _ => {}
+            }
+
+            Ok(SearchResultPage {
+                tracks,
+                page,
+                page_size,
+                has_more,
+            })
+        }
+    }
+}
+
 pub fn strip_html_tags(input: &str) -> String {
     let re = Regex::new(r"<[^>]+>").unwrap();
     re.replace_all(input, "")
@@ -393,7 +502,17 @@ pub fn normalize_cover(raw: Option<&str>) -> Option<String> {
 }
 
 pub async fn search_bilibili(state: &AppState, keyword: &str) -> Result<Vec<Track>, String> {
+    search_bilibili_paged(state, keyword, 1, "totalrank").await
+}
+
+pub async fn search_bilibili_paged(
+    state: &AppState,
+    keyword: &str,
+    page: u32,
+    order: &str,
+) -> Result<Vec<Track>, String> {
     let cookie = get_bilibili_cookie_header(state).await;
+    let page_str = page.max(1).to_string();
 
     // 1. 优先使用 WBI 签名搜索接口，避免 B站 412 风控拦截
     let mut wbi_url = String::new();
@@ -402,8 +521,9 @@ pub async fn search_bilibili(state: &AppState, keyword: &str) -> Result<Vec<Trac
             vec![
                 ("search_type", "video".to_string()),
                 ("keyword", keyword.to_string()),
-                ("page", "1".to_string()),
+                ("page", page_str.clone()),
                 ("page_size", "20".to_string()),
+                ("order", order.to_string()),
             ],
             &mixin_key,
         );
@@ -412,8 +532,8 @@ pub async fn search_bilibili(state: &AppState, keyword: &str) -> Result<Vec<Trac
 
     let encoded_kw = url::form_urlencoded::byte_serialize(keyword.as_bytes()).collect::<String>();
     let plain_url = format!(
-        "https://api.bilibili.com/x/web-interface/search/type?search_type=video&page=1&page_size=20&keyword={}",
-        encoded_kw
+        "https://api.bilibili.com/x/web-interface/search/type?search_type=video&page={}&page_size=20&order={}&keyword={}",
+        page_str, order, encoded_kw
     );
 
     let mut urls = Vec::new();

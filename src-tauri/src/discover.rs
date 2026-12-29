@@ -98,10 +98,19 @@ async fn fetch_bilibili_pool(state: &AppState, category: &str) -> Result<Vec<Tra
                 "爵士 放松 音乐",
             ];
             let idx = rand::thread_rng().gen_range(0..keywords.len());
-            let mut list = search_bilibili(state, keywords[idx]).await?;
+            let mut list = search_bilibili(state, keywords[idx]).await.unwrap_or_default();
             list.retain(|t| filter_listen_duration(t.duration));
             for t in &mut list {
                 t.badge = Some("放松精选".to_string());
+            }
+            if list.len() < TARGET_COUNT {
+                if let Ok(rank) = fetch_bilibili_ranking(state, 3, "音乐热门").await {
+                    for t in rank {
+                        if !list.iter().any(|x| x.id == t.id) {
+                            list.push(t);
+                        }
+                    }
+                }
             }
             Ok(list)
         }
@@ -112,29 +121,57 @@ async fn fetch_bilibili_pool(state: &AppState, category: &str) -> Result<Vec<Tra
                 "华语 歌单 合集 1小时",
                 "好听 歌单 合集",
                 "深夜 歌单 合集",
+                "流行歌曲 精选 歌单",
             ];
-            let idx = rand::thread_rng().gen_range(0..keywords.len());
-            let mut list = search_bilibili(state, keywords[idx]).await?;
+            let mut idx = rand::thread_rng().gen_range(0..keywords.len());
+            let mut list = search_bilibili(state, keywords[idx]).await.unwrap_or_default();
             list.retain(|t| filter_listen_duration(t.duration));
-            // 优先展示时长 >= 5 分钟的有歌单音乐合集
-            let mut long_list: Vec<Track> = list
+
+            // 若单次关键词返回过少，自动补充下一组词避免只剩两三条
+            let mut tries = 1usize;
+            while list.len() < TARGET_COUNT && tries < 3 {
+                idx = (idx + 1) % keywords.len();
+                tries += 1;
+                if let Ok(extra) = search_bilibili(state, keywords[idx]).await {
+                    for t in extra {
+                        if filter_listen_duration(t.duration) && !list.iter().any(|x| x.id == t.id) {
+                            list.push(t);
+                        }
+                    }
+                }
+            }
+
+            // 优先展示时长 >= 5 分钟的歌单音乐合集，但数量不足时保留全部有效曲目
+            let long_list: Vec<Track> = list
                 .iter()
                 .filter(|t| t.duration.unwrap_or(0.0) >= 300.0)
                 .cloned()
                 .collect();
-            if long_list.len() >= 8 {
+            if long_list.len() >= TARGET_COUNT {
                 list = long_list;
-            } else {
-                long_list.clear();
             }
             for t in &mut list {
                 t.badge = Some("歌单合集".to_string());
             }
-            if list.is_empty() {
-                fetch_bilibili_ranking(state, 3, "音乐热门").await
-            } else {
-                Ok(list)
+            if list.len() < TARGET_COUNT {
+                if let Ok(rank) = fetch_bilibili_ranking(state, 3, "音乐热门").await {
+                    for t in rank {
+                        if !list.iter().any(|x| x.id == t.id) {
+                            list.push(t);
+                        }
+                    }
+                }
             }
+            if list.len() < TARGET_COUNT {
+                if let Ok(region) = fetch_bilibili_region(state, 31, "翻唱精选").await {
+                    for t in region {
+                        if !list.iter().any(|x| x.id == t.id) {
+                            list.push(t);
+                        }
+                    }
+                }
+            }
+            Ok(list)
         }
     }
 }
@@ -239,11 +276,30 @@ async fn fetch_bilibili_rcmd_filtered(state: &AppState) -> Result<Vec<Track>, St
         }
     }
 
-    // Backfill with Bilibili music ranking when personalized matches are fewer than a full batch
+    // Backfill with Bilibili music ranking & region when personalized matches are fewer than a full batch
     if matched.len() < TARGET_COUNT {
         if let Ok(rank) = fetch_bilibili_ranking(state, 3, "音乐热门").await {
             for t in rank {
                 if !matched.iter().any(|m| m.id == t.id) {
+                    matched.push(t);
+                }
+            }
+        }
+    }
+    if matched.len() < TARGET_COUNT {
+        if let Ok(cover) = fetch_bilibili_region(state, 31, "翻唱精选").await {
+            for t in cover {
+                if !matched.iter().any(|m| m.id == t.id) {
+                    matched.push(t);
+                }
+            }
+        }
+    }
+    if matched.len() < TARGET_COUNT {
+        if let Ok(extra) = search_bilibili(state, "华语 流行 音乐").await {
+            for mut t in extra {
+                if filter_listen_duration(t.duration) && !matched.iter().any(|m| m.id == t.id) {
+                    t.badge = Some("热门音乐".to_string());
                     matched.push(t);
                 }
             }
@@ -490,14 +546,14 @@ async fn fetch_youtube_pool(state: &AppState, category: &str) -> Result<Vec<Trac
     };
 
     let mut rng_idx = rand::thread_rng().gen_range(0..pool.len());
-    let mut tracks = search_youtube(state, pool[rng_idx], 20).await.unwrap_or_default();
+    let mut tracks = search_youtube(state, pool[rng_idx], 30).await.unwrap_or_default();
     tracks.retain(|t| filter_listen_duration(t.duration));
-    // 如果单组词返回不足 12 条，自动补充下一组关键词确保填满一页
+    // 如果单组词返回不足 TARGET_COUNT 条，自动轮换补充关键词确保填满一页
     let mut tried = 1usize;
-    while tracks.len() < 12 && tried < pool.len() && tried < 3 {
+    while tracks.len() < TARGET_COUNT && tried < pool.len() {
         rng_idx = (rng_idx + 1) % pool.len();
         tried += 1;
-        if let Ok(extra) = search_youtube(state, pool[rng_idx], 20).await {
+        if let Ok(extra) = search_youtube(state, pool[rng_idx], 30).await {
             for t in extra {
                 if !filter_listen_duration(t.duration) {
                     continue;

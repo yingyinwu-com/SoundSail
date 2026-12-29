@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use models::{
     AccountStatus, AppSettings, AppState, AudioSource, BiliQrCode, BiliQrPollResult, BiliUserInfo,
     BiliVideoPages, DownloadItem, LyricSearchResult, LyricState, LyricStylePayload, Playlist,
-    ResolvedStream, Track, YtDeviceCode, YtDevicePollResult,
+    ResolvedStream, SearchResultPage, Track, YtDeviceCode, YtDevicePollResult,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::RwLock;
@@ -109,6 +109,26 @@ async fn search_tracks(
     source: AudioSource,
 ) -> Result<Vec<Track>, String> {
     resolver::search_tracks(Arc::clone(state.inner()), query, source).await
+}
+
+#[tauri::command]
+async fn search_tracks_paged(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    source: AudioSource,
+    page: Option<u32>,
+    sort: Option<String>,
+    duration_filter: Option<String>,
+) -> Result<SearchResultPage, String> {
+    resolver::search_tracks_paged(
+        Arc::clone(state.inner()),
+        query,
+        source,
+        page.unwrap_or(1),
+        sort.unwrap_or_else(|| "relevance".to_string()),
+        duration_filter.unwrap_or_else(|| "all".to_string()),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -454,6 +474,13 @@ fn update_tray_status(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
@@ -528,6 +555,7 @@ pub fn run() {
             download_yt_dlp,
             update_yt_dlp,
             search_tracks,
+            search_tracks_paged,
             get_bili_pages,
             import_external_playlist,
             match_track_candidates,

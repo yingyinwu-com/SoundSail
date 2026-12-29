@@ -64,6 +64,14 @@ fn default_shortcut_lyric() -> String {
     "Ctrl+Alt+L".to_string()
 }
 
+fn default_startup_play_mode() -> String {
+    "resume".to_string()
+}
+
+fn default_first_run_track_url() -> String {
+    "BV1ku2KzWEas".to_string()
+}
+
 pub fn default_recommend_keywords() -> Vec<String> {
     vec![
         "音乐", "歌", "翻唱", "MV", "Live", "现场", "演奏", "钢琴",
@@ -117,6 +125,16 @@ pub struct AppSettings {
     pub youtube_fallback_api: String,
     #[serde(default = "default_true")]
     pub youtube_auto_bili_fallback: bool,
+    #[serde(default = "default_startup_play_mode")]
+    pub startup_play_mode: String,
+    #[serde(default = "default_first_run_track_url")]
+    pub first_run_track_url: String,
+    #[serde(default)]
+    pub first_run_played: bool,
+    #[serde(default)]
+    pub last_track: Option<Track>,
+    #[serde(default)]
+    pub last_position: f64,
 }
 
 impl Default for AppSettings {
@@ -142,6 +160,11 @@ impl Default for AppSettings {
             shortcut_lyric: default_shortcut_lyric(),
             youtube_fallback_api: String::new(),
             youtube_auto_bili_fallback: true,
+            startup_play_mode: default_startup_play_mode(),
+            first_run_track_url: default_first_run_track_url(),
+            first_run_played: false,
+            last_track: None,
+            last_position: 0.0,
         }
     }
 }
@@ -172,6 +195,15 @@ pub struct Track {
     pub part_index: Option<u32>,
     #[serde(default)]
     pub page_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResultPage {
+    pub tracks: Vec<Track>,
+    pub page: u32,
+    pub page_size: usize,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

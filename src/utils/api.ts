@@ -13,6 +13,9 @@ import type {
   LyricState,
   Playlist,
   ResolvedStream,
+  SearchDurationFilter,
+  SearchResultPage,
+  SearchSort,
   Track,
   YtDeviceCode,
   YtDevicePollResult,
@@ -33,6 +36,20 @@ export const updateYtDlp = () => invoke<string>('update_yt_dlp');
 
 export const searchTracks = (query: string, source: AudioSource) =>
   invoke<Track[]>('search_tracks', { query, source });
+export const searchTracksPaged = (
+  query: string,
+  source: AudioSource,
+  page = 1,
+  sort: SearchSort = 'relevance',
+  durationFilter: SearchDurationFilter = 'all',
+) =>
+  invoke<SearchResultPage>('search_tracks_paged', {
+    query,
+    source,
+    page,
+    sort,
+    durationFilter,
+  });
 export const getBiliPages = (bvid: string) =>
   invoke<BiliVideoPages>('get_bili_pages', { bvid });
 export const importExternalPlaylist = (

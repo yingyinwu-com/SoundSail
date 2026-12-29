@@ -217,22 +217,31 @@ async fn handle_stream(
     }
 
     // Critical fix for WebView2 <audio> NotSupportedError:
-    // Bilibili DASH .m4s audio CDNs often return `video/mp4` or `application/octet-stream`,
-    // which causes HTMLAudioElement to reject the stream. Normalize to `audio/mp4`.
+    // Bilibili DASH .m4s and some YouTube CDNs return `video/mp4` / `video/webm` / `application/octet-stream`,
+    // which causes HTMLAudioElement to reject the stream. Normalize to audio/* MIME types.
     let raw_ct = upstream
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    let normalized_ct = if is_bilibili
-        && (raw_ct.is_empty()
-            || raw_ct.eq_ignore_ascii_case("application/octet-stream")
-            || raw_ct.to_ascii_lowercase().starts_with("video/mp4"))
-    {
-        "audio/mp4"
-    } else if raw_ct.is_empty() || raw_ct.eq_ignore_ascii_case("application/octet-stream") {
-        infer_mime_from_url(&target_url).unwrap_or("audio/mp4")
+    let lower_ct = raw_ct.to_ascii_lowercase();
+    let normalized_ct = if status.is_success() {
+        if is_bilibili
+            && (raw_ct.is_empty()
+                || lower_ct == "application/octet-stream"
+                || lower_ct.starts_with("video/mp4"))
+        {
+            "audio/mp4"
+        } else if lower_ct.starts_with("video/mp4") {
+            "audio/mp4"
+        } else if lower_ct.starts_with("video/webm") {
+            "audio/webm"
+        } else if raw_ct.is_empty() || lower_ct == "application/octet-stream" {
+            infer_mime_from_url(&target_url).unwrap_or("audio/mp4")
+        } else {
+            raw_ct
+        }
     } else {
         raw_ct
     };

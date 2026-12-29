@@ -837,8 +837,17 @@ pub async fn search_youtube_web(
     keyword: &str,
     limit: usize,
 ) -> Result<Vec<Track>, String> {
+    search_youtube_web_sorted(state, keyword, limit, None).await
+}
+
+pub async fn search_youtube_web_sorted(
+    state: &AppState,
+    keyword: &str,
+    limit: usize,
+    sp: Option<&str>,
+) -> Result<Vec<Track>, String> {
     let client = state.get_youtube_client().await?;
-    let body = json!({
+    let mut body = json!({
         "query": keyword,
         "context": {
             "client": {
@@ -849,6 +858,11 @@ pub async fn search_youtube_web(
             }
         }
     });
+    if let Some(params) = sp.filter(|s| !s.is_empty()) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("params".to_string(), Value::String(params.to_string()));
+        }
+    }
     let resp = client
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("User-Agent", DEFAULT_USER_AGENT)
