@@ -1,6 +1,6 @@
 [package]
 name = "soundsail"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lightweight Windows pure audio player powered by Tauri 2"
 authors = ["SoundSail"]
 edition = "2021"
