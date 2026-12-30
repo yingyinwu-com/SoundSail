@@ -2,6 +2,24 @@
 
 极致轻量、低内存占用的 Windows 桌面纯音频播放器，基于 **Tauri 2.0 + Vue 3 + TypeScript + Vite** 构建。专注精致、极简、低开销的纯音频聆听体验。
 
+## 界面预览
+
+| 发现精选 | 搜索与筛选（支持翻页） |
+| :---: | :---: |
+| ![发现精选](docs/screenshots/discover.png) | ![搜索与筛选](docs/screenshots/search.png) |
+
+| 随心漫游电台 | 音乐榜单 |
+| :---: | :---: |
+| ![随心漫游电台](docs/screenshots/roam.png) | ![音乐榜单](docs/screenshots/charts.png) |
+
+| 沉浸式歌词面板 | 账号、启动播放与外观设置 |
+| :---: | :---: |
+| ![沉浸式歌词面板](docs/screenshots/lyrics.png) | ![账号与外观设置](docs/screenshots/settings-accounts.png) |
+
+| 缓存、全局快捷键与代理设置 |
+| :---: |
+| ![缓存、全局快捷键与代理设置](docs/screenshots/settings-advanced.png) |
+
 ## 核心特性
 
 - **真正只加载纯音频流（零视频流量）**：
